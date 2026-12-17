@@ -68,6 +68,8 @@ if TYPE_CHECKING:
 DEFAULT_CLIENT_INFO = types.Implementation(name="mcp", version="0.1.0")
 DISCOVER_TIMEOUT_SECONDS = 10.0
 _NOTIFICATION_QUEUE_SIZE: Final = 256
+_SCHEMA_REFRESH_PAGE_CAP: Final = 100
+"""Page cap for the tools/list walk in `validate_tool_result`: a paginator that never ends cannot hang a call."""
 
 logger = logging.getLogger("client")
 
@@ -1163,8 +1165,13 @@ class ClientSession:
                 schema is invalid or has a `$ref` that does not resolve within the schema document.
         """
         if name not in self._tool_output_schemas:
-            # refresh output schema cache
-            await self.list_tools()
+            # refresh output schema cache, following pages until one lists the tool
+            params: types.PaginatedRequestParams | None = None
+            for _ in range(_SCHEMA_REFRESH_PAGE_CAP):
+                page = await self.list_tools(params=params)
+                if name in self._tool_output_schemas or page.next_cursor is None:
+                    break
+                params = types.PaginatedRequestParams(cursor=page.next_cursor)
 
         output_schema = None
         if name in self._tool_output_schemas:

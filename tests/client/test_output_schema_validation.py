@@ -249,3 +249,61 @@ async def test_a_result_can_still_be_validated_explicitly_when_validation_is_off
 
     # SDK-authored prefix only; the tail is `jsonschema`'s text.
     assert str(exc_info.value).startswith("Invalid structured content returned by tool get_order: ")
+
+
+@pytest.mark.anyio
+async def test_a_tool_listed_on_a_later_page_has_its_structured_content_validated():
+    """SDK-defined: the schema lookup follows `next_cursor`, so a tool on page 2 is validated
+    like one on page 1 (#4132)."""
+    later_tool = Tool(
+        name="later",
+        input_schema={"type": "object"},
+        output_schema={"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+    )
+    cursors: list[str | None] = []
+
+    async def on_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
+        cursor = params.cursor if params else None
+        cursors.append(cursor)
+        if cursor is None:
+            return ListToolsResult(tools=[Tool(name="first", input_schema={"type": "object"})], next_cursor="2")
+        return ListToolsResult(tools=[later_tool])
+
+    async def on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
+        assert params.name == "later"
+        return CallToolResult(content=[], structured_content={"n": "not-an-int"})
+
+    server = Server("test-server", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+
+    async with Client(server) as client:
+        with pytest.raises(RuntimeError) as exc_info:
+            await client.call_tool("later", {})
+
+    assert str(exc_info.value).startswith("Invalid structured content returned by tool later: ")
+    assert cursors == [None, "2"]
+
+
+@pytest.mark.anyio
+async def test_the_schema_lookup_stops_walking_a_paginator_that_never_ends(caplog: pytest.LogCaptureFixture):
+    """SDK-defined: the page walk is capped, so a server that always returns `next_cursor`
+    cannot hang `call_tool`; the tool is then treated as unlisted."""
+    list_calls = 0
+
+    async def on_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
+        nonlocal list_calls
+        list_calls += 1
+        return ListToolsResult(tools=[], next_cursor=str(list_calls))
+
+    async def on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
+        assert params.name == "mystery_tool"
+        return CallToolResult(content=[], structured_content={"result": 42})
+
+    server = Server("test-server", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+    caplog.set_level(logging.WARNING)
+
+    async with Client(server) as client:
+        result = await client.call_tool("mystery_tool", {})
+
+    assert result.structured_content == {"result": 42}
+    assert list_calls == 100
+    assert "Tool mystery_tool not listed" in caplog.text
