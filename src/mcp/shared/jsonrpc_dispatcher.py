@@ -496,10 +496,18 @@ class JSONRPCDispatcher(Dispatcher[TransportT]):
         if self._closed:
             logger.debug("dropped %s: dispatcher closed", method)
             return
+        out_params = dict(params) if params is not None else None
+        # SEP-414: carry the ambient trace context, as requests do. Log messages are
+        # skipped (as in the TypeScript SDK); nothing is added outside a recording span.
+        if method != "notifications/message":
+            out_meta = dict((out_params or {}).get("_meta") or {})
+            inject_trace_context(out_meta)
+            if out_meta:
+                out_params = {**(out_params or {}), "_meta": out_meta}
         # Leave `params` unset when None: with `exclude_unset=True` an explicit
         # None would serialize as `"params": null`, which JSON-RPC 2.0 forbids.
-        if params is not None:
-            msg = JSONRPCNotification(jsonrpc="2.0", method=method, params=dict(params))
+        if out_params is not None:
+            msg = JSONRPCNotification(jsonrpc="2.0", method=method, params=out_params)
         else:
             msg = JSONRPCNotification(jsonrpc="2.0", method=method)
         try:

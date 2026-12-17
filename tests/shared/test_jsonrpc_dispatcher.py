@@ -10,6 +10,7 @@ from typing import Any
 import anyio
 import anyio.lowlevel
 import pytest
+from logfire.testing import CaptureLogfire
 from mcp_types import (
     CONNECTION_CLOSED,
     INTERNAL_ERROR,
@@ -29,12 +30,14 @@ from mcp_types import (
     RequestId,
     Tool,
 )
+from opentelemetry.trace import SpanKind
 from trio.testing import MockClock
 
 from mcp import Client
 from mcp.server import Server, ServerRequestContext
 from mcp.shared._compat import resync_tracer
 from mcp.shared._context_streams import ContextReceiveStream, ContextSendStream
+from mcp.shared._otel import otel_span
 from mcp.shared.dispatcher import CallOptions, DispatchContext, OnRequest, coerce_request_id
 from mcp.shared.exceptions import ConnectionClosedError, MCPError, NoBackChannelError
 from mcp.shared.jsonrpc_dispatcher import (  # pyright: ignore[reportPrivateUsage]
@@ -2529,3 +2532,35 @@ async def test_send_raw_request_with_caller_supplied_string_id_is_verbatim_on_th
         for stream in (c2s_send, c2s_recv, s2c_send, s2c_recv):
             stream.close()
     assert result_box == [{"ok": True}]
+
+
+@pytest.mark.anyio
+async def test_notify_inside_a_span_adds_trace_context_and_keeps_caller_meta(capfire: CaptureLogfire):
+    """SDK-defined, mirroring SEP-414 for requests: `notify` injects the ambient trace context into
+    `_meta`, merged with caller keys, and adds `_meta` even when the notification had no params."""
+    w3c = {"traceparent", "tracestate"}
+    async with running_pair(jsonrpc_pair) as (client, _, _, server_rec):
+        with anyio.fail_after(5), otel_span("agent", kind=SpanKind.INTERNAL):
+            await client.notify("notifications/roots/list_changed", None)
+            await client.notify("notifications/custom", {"x": 1, "_meta": {"k": "v"}})
+            while len(server_rec.notifications) < 2:
+                await anyio.wait_all_tasks_blocked()
+
+    [(_, bare), (_, with_meta)] = server_rec.notifications
+    assert bare is not None and set(bare) == {"_meta"}
+    assert "traceparent" in bare["_meta"]
+    assert with_meta is not None and with_meta["x"] == 1
+    assert set(with_meta["_meta"]) - w3c == {"k"}
+    assert "traceparent" in with_meta["_meta"]
+
+
+@pytest.mark.anyio
+async def test_notify_leaves_log_messages_without_trace_context(capfire: CaptureLogfire):
+    """SDK-defined, matching the TypeScript SDK: `notifications/message` is sent as given, even inside a span."""
+    params = {"level": "info", "data": "hello"}
+    async with running_pair(jsonrpc_pair) as (client, _, _, server_rec):
+        with anyio.fail_after(5), otel_span("agent", kind=SpanKind.INTERNAL):
+            await client.notify("notifications/message", params)
+            await server_rec.notified.wait()
+
+    assert server_rec.notifications == [("notifications/message", params)]
